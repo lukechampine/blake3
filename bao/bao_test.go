@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
+	"math/rand"
 	"os"
 	"testing"
 
@@ -238,4 +241,178 @@ func TestBaoSlice(t *testing.T) {
 			}
 		}
 	}
+}
+
+// sequential hides the Seek method of r, so that ExtractSlice reads the whole
+// encoding.
+type sequential struct{ io.Reader }
+
+// noSeek has a Seek method that always fails, like os.Stdin.
+type noSeek struct{ io.Reader }
+
+func (noSeek) Seek(int64, int) (int64, error) { return 0, errors.New("illegal seek") }
+
+// sliceGroups returns the chunk groups of data that ExtractSlice needs from an
+// outboard encoding.
+func sliceGroups(data []byte, groupSize, off, length uint64) []byte {
+	var groups []byte
+	for pos := uint64(0); pos < uint64(len(data)); pos += groupSize {
+		end := min(pos+groupSize, uint64(len(data)))
+		if pos < off+length && off < end {
+			groups = append(groups, data[pos:end]...)
+		}
+	}
+	return groups
+}
+
+func TestExtractSliceSeek(t *testing.T) {
+	// extracting from a seekable encoding must produce the same slice, and
+	// leave the encoding at the same position, as reading it sequentially
+	r := rand.New(rand.NewSource(1))
+	data := make([]byte, 300*1024+7)
+	r.Read(data)
+	for _, group := range []int{0, 2} {
+		groupSize := uint64(1024 << group)
+		for _, size := range []uint64{0, 1, 1023, 1024, 1025, 4096, 4097, 9*1024 + 1, 64 * 1024, uint64(len(data))} {
+			data := data[:size]
+			combined, _ := bao.EncodeBuf(data, group, false)
+			outboard, _ := bao.EncodeBuf(data, group, true)
+			var ranges [][2]uint64
+			for _, off := range []uint64{0, 1, groupSize - 1, groupSize, groupSize + 1, size / 2, size - 1, size} {
+				for _, length := range []uint64{0, 1, groupSize, 2*groupSize + 3, size - off} {
+					ranges = append(ranges, [2]uint64{off, length})
+				}
+			}
+			for i := 0; i < 20; i++ {
+				off := uint64(r.Int63n(int64(size) + 1))
+				ranges = append(ranges, [2]uint64{off, uint64(r.Int63n(int64(size-off) + 1))})
+			}
+			for _, rg := range ranges {
+				off, length := rg[0], rg[1]
+				if off > size || length > size-off {
+					continue
+				}
+				groups := sliceGroups(data, groupSize, off, length)
+				for _, enc := range []struct {
+					name           string
+					data, outboard []byte
+				}{
+					{"combined", combined, nil},
+					{"outboard", groups, outboard},
+				} {
+					extract := func(wrap func(io.Reader) io.Reader) ([]byte, int, error) {
+						var buf bytes.Buffer
+						d, o := bytes.NewReader(enc.data), bytes.NewReader(enc.outboard)
+						var err error
+						if enc.outboard == nil {
+							err = bao.ExtractSlice(&buf, wrap(d), nil, group, off, length)
+						} else {
+							err = bao.ExtractSlice(&buf, d, wrap(o), group, off, length)
+						}
+						return buf.Bytes(), d.Len() + o.Len(), err
+					}
+					want, wantLeft, err := extract(func(r io.Reader) io.Reader { return sequential{r} })
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, w := range []struct {
+						name string
+						wrap func(io.Reader) io.Reader
+					}{
+						{"seek", func(r io.Reader) io.Reader { return r }},
+						{"failing seek", func(r io.Reader) io.Reader { return noSeek{r} }},
+					} {
+						got, left, err := extract(w.wrap)
+						if err != nil || !bytes.Equal(got, want) || left != wantLeft {
+							t.Errorf("%s %s: group %d, size %d, slice [%d, +%d): err %v, slice equal %v, %d bytes left (want %d)",
+								enc.name, w.name, group, size, off, length, err, bytes.Equal(got, want), left, wantLeft)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestExtractSliceSeekTruncated(t *testing.T) {
+	// a truncated encoding is still reported when the missing part is skipped
+	data := make([]byte, 64*1024)
+	combined, _ := bao.EncodeBuf(data, 0, false)
+	outboard, _ := bao.EncodeBuf(data, 0, true)
+	for _, cut := range []int{1, 64, 1024} {
+		if err := bao.ExtractSlice(io.Discard, bytes.NewReader(combined[:len(combined)-cut]), nil, 0, 0, 1024); err == nil {
+			t.Error("combined: no error for an encoding missing", cut, "bytes")
+		}
+		if err := bao.ExtractSlice(io.Discard, bytes.NewReader(data[:1024]), bytes.NewReader(outboard[:len(outboard)-cut]), 0, 0, 1024); err == nil {
+			t.Error("outboard: no error for an encoding missing", cut, "bytes")
+		}
+	}
+}
+
+// countingReader counts the bytes read through it.
+type countingReader struct {
+	*bytes.Reader
+	n int
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.Reader.Read(p)
+	c.n += n
+	return n, err
+}
+
+func TestExtractSliceSeekSkips(t *testing.T) {
+	// only the parents on the path to the slice are read: 8 bytes of header,
+	// 64 per level (10 levels), and one byte to check the end of each skipped
+	// subtree that has parents (all right siblings but the last, a leaf)
+	data := make([]byte, 1<<20)
+	outboard, _ := bao.EncodeBuf(data, 0, true)
+	o := &countingReader{Reader: bytes.NewReader(outboard)}
+	if err := bao.ExtractSlice(io.Discard, bytes.NewReader(data[:1024]), o, 0, 0, 1024); err != nil {
+		t.Fatal(err)
+	} else if want := 8 + 10*64 + 9; o.n != want {
+		t.Errorf("read %d bytes of a %d-byte outboard, want %d", o.n, len(outboard), want)
+	}
+}
+
+func BenchmarkExtractSlice(b *testing.B) {
+	// a 1 KiB slice from the middle of a 16 MiB blob
+	data := make([]byte, 16<<20)
+	off := uint64(len(data) / 2)
+	const length = 1024
+	combined, _ := bao.EncodeBuf(data, 0, false)
+	outboard, _ := bao.EncodeBuf(data, 0, true)
+	file := func(b *testing.B, enc []byte) *os.File {
+		f, err := os.CreateTemp(b.TempDir(), "bao")
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Cleanup(func() { f.Close() })
+		if _, err := f.Write(enc); err != nil {
+			b.Fatal(err)
+		}
+		return f
+	}
+	b.Run("outboard/bytes", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			bao.ExtractSlice(io.Discard, bytes.NewReader(data[off:][:length]), bytes.NewReader(outboard), 0, off, length)
+		}
+	})
+	b.Run("outboard/file", func(b *testing.B) {
+		b.ReportAllocs()
+		f := file(b, outboard)
+		for i := 0; i < b.N; i++ {
+			f.Seek(0, io.SeekStart)
+			bao.ExtractSlice(io.Discard, bytes.NewReader(data[off:][:length]), f, 0, off, length)
+		}
+	})
+	b.Run("combined/file", func(b *testing.B) {
+		b.ReportAllocs()
+		f := file(b, combined)
+		for i := 0; i < b.N; i++ {
+			f.Seek(0, io.SeekStart)
+			bao.ExtractSlice(io.Discard, f, nil, 0, off, length)
+		}
+	})
 }
