@@ -223,10 +223,21 @@ func VerifyBuf(data, outboard []byte, group int, root [32]byte) bool {
 // ExtractSlice returns the slice encoding for the given offset and length. When
 // extracting from an outboard encoding, data should contain only the chunk
 // groups that will be present in the slice.
+//
+// If the encoding (outboard, or data for a combined encoding) implements
+// io.Seeker, the subtrees outside the slice are skipped instead of read.
 func ExtractSlice(dst io.Writer, data, outboard io.Reader, group int, offset uint64, length uint64) error {
 	combinedEncoding := outboard == nil
 	if combinedEncoding {
 		outboard = data
+	}
+	// Not every io.Seeker can seek (os.Stdin cannot), so try an innocent seek
+	// first, as archive/tar does.
+	seeker, _ := outboard.(io.Seeker)
+	if seeker != nil {
+		if _, err := seeker.Seek(0, io.SeekCurrent); err != nil {
+			seeker = nil
+		}
 	}
 	groupSize := uint64(guts.ChunkSize << group)
 	buf := make([]byte, groupSize)
@@ -239,10 +250,29 @@ func ExtractSlice(dst io.Writer, data, outboard io.Reader, group int, offset uin
 			}
 		}
 	}
+	skip := func(n uint64) {
+		// seek to the last byte and read it, so a truncated encoding is
+		// still reported
+		if err == nil && n > 0 {
+			if _, err = seeker.Seek(int64(n-1), io.SeekCurrent); err == nil {
+				read(outboard, 1, false)
+			}
+		}
+	}
 	var rec func(pos, bufLen uint64)
 	rec = func(pos, bufLen uint64) {
 		inSlice := pos < (offset+length) && offset < (pos+bufLen)
 		if err != nil {
+			return
+		} else if !inSlice && seeker != nil && bufLen < 1<<62 { // n fits in an int64
+			var n uint64 // encoded size of the subtree
+			if bufLen > groupSize {
+				n = 64 * ((bufLen+groupSize-1)/groupSize - 1)
+			}
+			if combinedEncoding {
+				n += bufLen
+			}
+			skip(n)
 			return
 		} else if bufLen <= groupSize {
 			if combinedEncoding || inSlice {
