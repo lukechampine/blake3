@@ -1,8 +1,10 @@
 package guts
 
 import (
+	"fmt"
 	"math/bits"
 	"math/rand"
+	"sync/atomic"
 	"testing"
 )
 
@@ -112,6 +114,44 @@ func TestCompressNode(t *testing.T) {
 				t.Fatalf("counter %#x:\ngot  %x\nwant %x", counter, got, exp)
 			}
 		}
+	}
+}
+
+func TestCompressBuffersParallel(t *testing.T) {
+	tests := []struct {
+		workers int
+		numBufs int
+	}{
+		// batch == 1 (below transition)
+		{workers: 2, numBufs: 2},
+		{workers: 2, numBufs: 7},
+		{workers: 4, numBufs: 15},
+		{workers: 16, numBufs: 64},
+		// batch transitions (1 < batch < 64) and partial final batches
+		{workers: 2, numBufs: 17},
+		{workers: 2, numBufs: 33},
+		{workers: 4, numBufs: 65},
+		{workers: 8, numBufs: 257},
+		// batch hits 64-buffer cap, exact and partial final batches
+		{workers: 2, numBufs: 512},
+		{workers: 2, numBufs: 513},
+		{workers: 4, numBufs: 1025},
+		{workers: 16, numBufs: 4096},
+		{workers: 16, numBufs: 4161},
+	}
+
+	for _, tc := range tests {
+		t.Run(fmt.Sprintf("w=%d/n=%d", tc.workers, tc.numBufs), func(t *testing.T) {
+			counts := make([]atomic.Int32, tc.numBufs)
+			compressBuffersParallel(tc.numBufs, tc.workers, func(i int) {
+				counts[i].Add(1)
+			})
+			for i := range counts {
+				if got := counts[i].Load(); got != 1 {
+					t.Fatalf("index %d processed %d times, want 1", i, got)
+				}
+			}
+		})
 	}
 }
 

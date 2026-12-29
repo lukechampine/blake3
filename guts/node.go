@@ -109,12 +109,21 @@ func CompressBuffers(cvs [][8]uint32, buf []byte, key *[8]uint32, counter uint64
 }
 
 func compressBuffersParallel(numBufs, workers int, compress func(i int)) {
-	// NOTE: the workers claim one buffer at a time, rather than each taking
-	// an equal share, since some cores may be much slower than others.
+	// NOTE: workers claim contiguous batches dynamically rather than taking
+	// an equal static share (for heterogeneous cores) or 1 buffer at a time
+	// (which causes page-fault contention on large mmap'd inputs).
+	batch := min(max(numBufs/(workers*4), 1), 64)
 	var next atomic.Int64
 	work := func() {
-		for i := int(next.Add(1)) - 1; i < numBufs; i = int(next.Add(1)) - 1 {
-			compress(i)
+		for {
+			start := int(next.Add(int64(batch))) - batch
+			if start >= numBufs {
+				return
+			}
+			end := min(start+batch, numBufs)
+			for i := start; i < end; i++ {
+				compress(i)
+			}
 		}
 	}
 	var wg sync.WaitGroup
@@ -125,7 +134,7 @@ func compressBuffersParallel(numBufs, workers int, compress func(i int)) {
 			// NOTE: a goroutine can take a while to start. If it only gets
 			// going as the work is about to run out, leave the rest to the
 			// caller, rather than making the caller wait for us.
-			if numBufs-int(next.Load()) < 2 {
+			if numBufs-int(next.Load()) < 2*batch {
 				return
 			}
 			work()
