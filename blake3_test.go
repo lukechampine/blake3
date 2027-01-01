@@ -150,6 +150,23 @@ func TestXOF(t *testing.T) {
 	if err == nil {
 		t.Error("expected invalid offset error, got nil")
 	}
+	// Seeking beyond the end of the stream (2^64-1 bytes) must not wrap
+	// around to the beginning.
+	if _, err = xof.Seek(1, io.SeekEnd); err == nil {
+		t.Error("expected invalid offset error, got nil")
+	}
+	xof.Seek(-10, io.SeekEnd)
+	if _, err = xof.Seek(20, io.SeekCurrent); err == nil {
+		t.Error("expected invalid offset error, got nil")
+	}
+	// A failed seek must not move the position: the 10 remaining bytes
+	// are still readable, followed by EOF.
+	if n, err := xof.Read(buf); n != 10 || err != nil {
+		t.Errorf("expected (10, nil) after failed seek, got (%v, %v)", n, err)
+	}
+	if n, err := xof.Read(buf); n != 0 || err != io.EOF {
+		t.Errorf("expected (0, EOF) after failed seek, got (%v, %v)", n, err)
+	}
 
 	// test invalid seek whence
 	didPanic := func() (p bool) {
