@@ -395,9 +395,15 @@ func (or *OutputReader) Seek(offset int64, whence int) (int64, error) {
 			}
 			off -= uint64(-offset)
 		} else {
+			if uint64(offset) > math.MaxUint64-off {
+				return 0, errors.New("seek position beyond end of stream")
+			}
 			off += uint64(offset)
 		}
 	case io.SeekEnd:
+		if offset > 0 {
+			return 0, errors.New("seek position beyond end of stream")
+		}
 		off = uint64(offset) - 1
 	default:
 		panic("invalid whence")
